@@ -32,7 +32,8 @@ needs a trailing `/`. `<M>` stands for the moniker.
 │   ├── gen_000041/               older complete generation (kept as a fallback)
 │   ├── gen_000042/               newest complete generation
 │   │   ├── sampler.json                                   sampler state (see below)
-│   │   ├── historyWindow.hdf5                             recent hot-chain steps (if the window is active)
+│   │   ├── hotArchive.hdf5                                thinned hot-chain history (if the archive is on)
+│   │   ├── historyWindow.hdf5                             recent hot-chain steps (if the window is active; WINDOW-LEGACY)
 │   │   ├── <M>_checkpoint_gaussianProposalVariables.json  Gaussian proposal widths
 │   │   ├── <M>_checkpoint_blockFisherProposalRef.json     pointer to the Fisher state (Fisher proposals only)
 │   │   └── MANIFEST.json                                  size + hash of every file above
@@ -101,7 +102,9 @@ than carrying on with a stale checkpoint.
   prior (plus status and model ID for RJ).
 - **Evidence:** `evidenceTotals`, each chain's log-likelihood sum and step count since the start of sampling.
   Chains whose history is not stored need these for the evidence to carry over.
-- **Hot-chain window:** `historyWindow`, giving the file name, the first chain and the number of rows.
+- **Hot-chain archive:** `hotArchive`, giving the file name, the first chain, the archive size, and each
+  chain's stride and next step (see [hot_chain_history.md](hot_chain_history.md)).
+- **Hot-chain window (WINDOW-LEGACY):** `historyWindow`, giving the file name, the first chain and the number of rows.
 - **Prior ranges:** `priorRanges`, if they were set.
 
 ### Proposal state
@@ -110,11 +113,18 @@ than carrying on with a stale checkpoint.
 |---|---|---|
 | Gaussian | Adapted per-chain widths | `<M>_checkpoint_gaussianProposalVariables.json` in each generation |
 | Fisher / block Fisher | Fisher matrices and their eigen-decompositions (frozen after burn-in) | `<M>_fisher/`. It is written once and rewritten only when a matrix changes. Each generation holds a small reference file with that file's size and hash. |
-| Differential evolution, GMM, KDE | Nothing of their own | They learn from chain history: the batch files for cold chains, `historyWindow.hdf5` for hot chains. |
+| Differential evolution, GMM, KDE | Nothing of their own | They learn from chain history: the batch files for cold chains; for hot chains `hotArchive.hdf5` (archive on) or `historyWindow.hdf5` (WINDOW-LEGACY). |
 
-### Hot-chain history window
+### Hot-chain history archive
 
-When `coldOnlyStorage` is on (and the run is not RJ), only cold chains go to the batch files. Each hot chain
+With `hotChainArchiveSize > 0`, each hot chain keeps a thinned archive of its whole sampling history, which
+differential evolution and the GMM learn from, and keeps only its current position in memory. Each generation
+saves the archive as `hotArchive.hdf5`, and a resume restores it exactly. See
+[hot_chain_history.md](hot_chain_history.md) for the design and why it replaces the window below.
+
+### Hot-chain history window (WINDOW-LEGACY)
+
+When the archive is off and `coldOnlyStorage` is on (and the run is not RJ), only cold chains go to the batch files. Each hot chain
 keeps only its last `hotChainHistoryLength` steps in memory, trimmed after every batch. This window feeds the
 history-based proposals.
 
@@ -189,7 +199,9 @@ This lets a resumed run use more threads, a different swap rate, or a larger tar
 | `batchSize` | 0 | Steps between checkpoints (see the timeline). |
 | `ignoreExistingCheckpoint` | false | true starts fresh even if a checkpoint exists. **Prefer an empty `outputDir`:** a fresh run writes `batch_000000.hdf5` onward over the old run's batch files, which leaves the old generations unusable. |
 | `checkpointGenerationsToKeep` | 2 | Complete generations kept on disk. |
-| `hotChainHistoryLength` | 2000 | Hot-chain window length (only with `coldOnlyStorage`, non-RJ). 0 keeps the full history in memory and saves no window. |
+| `hotChainArchiveSize` | 0 | Rows in each hot chain's history archive (only with `coldOnlyStorage`, non-RJ). 0 turns it off. Cannot change on resume. See [hot_chain_history.md](hot_chain_history.md). |
+| `hotChainArchiveMinRows` | 1000 | Rows an archive needs before proposals use it (capped at half the archive size). |
+| `hotChainHistoryLength` | 2000 | WINDOW-LEGACY. Used only when the archive is off. Hot-chain window length (only with `coldOnlyStorage`, non-RJ). 0 keeps the full history in memory and saves no window. |
 | `resumeValueRelTol` | 1e-10 | Relative tolerance for the likelihood/prior check on resume. A negative value disables the check. |
 | `wallTimeLimitSeconds` | 0 | Stop after a batch once this many seconds since `sample()` began leave no room for another batch. 0 = no limit of its own. |
 | `wallTimeMarginSeconds` | 120 | Safety margin added to the budget for the next batch. |
@@ -229,9 +241,9 @@ it: start the program in the background, `trap` the signal and forward it with `
 - **RJ runs:**
   - Earlier samples stay in the batch files but are not reloaded, so the final `_output.hdf5` only covers the
     steps since the last restart.
-  - There is no hot-chain window.
-- **GMM:** the fitted mixture is not stored. On resume it is fitted again from the reloaded or windowed
-  history.
+  - There is no hot-chain window or archive.
+- **GMM:** the fitted mixture is not stored. On resume it is fitted again from the reloaded history, archive
+  or window.
 - **Bit-for-bit reproducibility:** resuming does not give the same samples as an uninterrupted run, because of
   the seed advance. Separately, the Armadillo generator used inside the GMM proposal is not seeded per chain,
   so even fresh runs with the same seed are not exactly reproducible once GMM is active.

@@ -507,8 +507,9 @@ void bayesshipSampler::sample()
 		}
 	}
 	if(resuming && samplingStarted){
-		restoreHotHistory(data);
+		restoreHotHistory(data);	/*WINDOW-LEGACY*/
 		applyEvidenceTotals(data, !RJ && rowsStored > 0);
+		restoreHotArchive(data);
 	}
 	installStopHandlers();
 	if(independentSamples == 0){
@@ -1843,6 +1844,7 @@ bool bayesshipSampler::commitBatch(samplerData *data)
 	}
 	#endif
 	samplingStarted = true;
+	updateHotArchive(data);
 	if(!writeCheckpoint(data)){
 		ok = false;
 	}
@@ -1952,6 +1954,17 @@ bool bayesshipSampler::writeCheckpoint(samplerData *data)
 		j["finalPosition"]["LogPrior"]["Chain "+std::to_string(i)] = data->priorVals[i][finalPos];
 	}
 
+	if(historyArchiveActive() && data->archiveStride.size() == (size_t)chainN){
+		/*Thinned whole-run history of the chains not stored in batch files (hotArchive.hdf5 holds the rows)*/
+		j["hotArchive"]["file"] = "hotArchive.hdf5";
+		j["hotArchive"]["firstChain"] = ensembleN;
+		j["hotArchive"]["size"] = hotChainArchiveSize;
+		for(int i = ensembleN ; i<chainN; i++){
+			j["hotArchive"]["stride"]["Chain "+std::to_string(i)] = data->archiveStride[i];
+			j["hotArchive"]["nextStep"]["Chain "+std::to_string(i)] = data->archiveNextStep[i];
+		}
+	}
+	/*WINDOW-LEGACY (see docs/hot_chain_history.md)*/
 	if(historyWindowActive()){
 		/*Recent steps of the chains not stored in batch files, so history-based proposals are not starved after a
 		 * resume. The current position is in finalPosition; the window is the steps before it.*/
@@ -1960,7 +1973,10 @@ bool bayesshipSampler::writeCheckpoint(samplerData *data)
 
 	bool ok = atomicWriteFile(tmpDir+"/sampler.json", j.dump());
 	#ifdef _HDF5
-	if(historyWindowActive()){
+	if(historyArchiveActive() && data->archiveStride.size() == (size_t)chainN){
+		ok = ok && data->write_hot_archive(ensembleN, tmpDir+"/hotArchive.hdf5") == 0;
+	}
+	if(historyWindowActive()){	/*WINDOW-LEGACY*/
 		ok = ok && data->write_history_window(ensembleN, hotChainHistoryLength-1, tmpDir+"/historyWindow.hdf5") == 0;
 	}
 	#endif
@@ -2143,6 +2159,24 @@ void bayesshipSampler::loadCheckpointFrom(const std::string &inputFile, const st
 	}
 	if(j.contains("coldOnlyStorage") && j["coldOnlyStorage"].get<bool>() != coldOnlyStorage){
 		errorMessage("ERROR: the checkpoint was written with a different coldOnlyStorage setting than the one now requested; the stored sample batches would not match.", 1);
+	}
+	resumeArchiveStride.clear();
+	resumeArchiveNextStep.clear();
+	resumeArchiveSize = 0;
+	if(j.contains("hotArchive")){
+		const nlohmann::json &a = j["hotArchive"];
+		resumeArchiveSize = a.at("size").get<int>();
+		resumeArchiveStride = std::vector<long long>(ensembleSize*ensembleN, 1);
+		resumeArchiveNextStep = std::vector<long long>(ensembleSize*ensembleN, 0);
+		for(int i = a.at("firstChain").get<int>() ; i<ensembleSize*ensembleN; i++){
+			resumeArchiveStride[i] = a["stride"].at("Chain "+std::to_string(i)).get<long long>();
+			resumeArchiveNextStep[i] = a["nextStep"].at("Chain "+std::to_string(i)).get<long long>();
+		}
+	}
+	/*The archive decides what the hot chains' proposals learn from: changing it would make the resumed run a
+	 * different sampler from the one it continues*/
+	if(resumeArchiveSize != 0 && resumeArchiveSize != hotChainArchiveSize){
+		errorMessage("ERROR: the checkpoint was written with hotChainArchiveSize "+std::to_string(resumeArchiveSize)+", but this run asks for "+std::to_string(hotChainArchiveSize)+". It cannot change when resuming.", 1);
 	}
 	dumpedUpTo = std::vector<int>(ensembleSize*ensembleN, rowsStored);
 	if(j.contains("rowsStoredPerChain")){
@@ -2344,22 +2378,129 @@ void bayesshipSampler::restoreHistory(samplerData *data)
 	#endif
 }
 
+/*WINDOW-LEGACY (see docs/hot_chain_history.md): the window is off when the archive is on*/
 bool bayesshipSampler::historyWindowActive()
 {
-	return coldOnlyStorage && !RJ && hotChainHistoryLength > 0 && ensembleSize > 1;
+	return coldOnlyStorage && !RJ && hotChainHistoryLength > 0 && ensembleSize > 1 && !historyArchiveActive();
 }
 
-/*! \brief Keep only the last hotChainHistoryLength steps of every chain that is not stored
+bool bayesshipSampler::historyArchiveActive()
+{
+	return coldOnlyStorage && !RJ && hotChainArchiveSize > 1 && ensembleSize > 1;
+}
+
+/*! \brief Drop the history of every chain that is not stored, keeping what proposals still need
  *
- * Called after a batch is committed and before the storage is extended for the next one. The stored (cold) chains
- * keep their full history: it is needed for the autocorrelation estimate and the final output.
+ * Called after a batch is committed and before the storage is extended for the next one. With the archive on,
+ * proposals learn from the archive, so only the current position stays; with the (legacy) window, the last
+ * hotChainHistoryLength steps stay. The dropped steps go into the evidence offsets (keepRecentHistory). The stored
+ * (cold) chains keep their full history: it is needed for the autocorrelation estimate and the final output.
  */
 void bayesshipSampler::trimHotHistory(samplerData *data)
 {
-	if(!historyWindowActive()){return;}
-	for(int i = ensembleN ; i<chainN; i++){
-		data->keepRecentHistory(i, hotChainHistoryLength);
+	int keep = 0;
+	if(historyArchiveActive()){
+		keep = 1;
 	}
+	else if(historyWindowActive()){	/*WINDOW-LEGACY*/
+		keep = hotChainHistoryLength;
+	}
+	if(keep < 1){return;}
+	for(int i = ensembleN ; i<chainN; i++){
+		data->keepRecentHistory(i, keep);
+	}
+}
+
+/*! \brief Add the batch just taken to the archive of every chain that is not stored
+ *
+ * Called from commitBatch before the checkpoint is written, so a checkpoint's archive covers every step the
+ * checkpoint counts, and a resumed run continues with exactly the archive an uninterrupted one would have.
+ */
+void bayesshipSampler::updateHotArchive(samplerData *data)
+{
+	if(!historyArchiveActive()){return;}
+	for(int i = ensembleN ; i<chainN; i++){
+		data->updateArchive(i, hotChainArchiveSize);
+	}
+}
+
+bool bayesshipSampler::useHistoryArchive(int chainID)
+{
+	if(burnPeriod || chainID < ensembleN || !historyArchiveActive()){return false;}
+	samplerData *data = getActiveData();
+	int minRows = std::max(2, std::min(hotChainArchiveMinRows, hotChainArchiveSize/2));
+	return data->archiveRows(chainID) >= minRows;
+}
+
+bool bayesshipSampler::drawHistoryPair(int chainID, positionInfo **first, positionInfo **second)
+{
+	samplerData *data = getActiveData();
+	gsl_rng *r = rvec[chainID];
+	if(useHistoryArchive(chainID)){
+		/*The archive is fixed during a batch: the pair comes from a pool that does not depend on the current step*/
+		const std::vector<positionInfo*> &rows = data->archivePositions[chainID];
+		int n = (int)rows.size();
+		int id1 = (int)(gsl_rng_uniform(r)*n);
+		int id2 = -1;
+		do{
+			id2 = (int)(gsl_rng_uniform(r)*n);
+		}while(id1 == id2);
+		*first = rows[id1];
+		*second = rows[id2];
+		return true;
+	}
+	int currentStep = data->currentStepID[chainID];
+	if(currentStep < 2){
+		return false;
+	}
+	if(burnPeriod || !burnData){
+		int id1 = (int)(gsl_rng_uniform(r)*currentStep);
+		int id2 = -1;
+		do{
+			id2 = (int)(gsl_rng_uniform(r)*currentStep);
+		}while(id1 == id2);
+		*first = data->positions[chainID][id1];
+		*second = data->positions[chainID][id2];
+		return true;
+	}
+	int burnIterations = burnData->currentStepID[chainID];
+	int id1 = (int)(gsl_rng_uniform(r)*(currentStep+burnIterations));
+	int id2 = -1;
+	do{
+		id2 = (int)(gsl_rng_uniform(r)*(currentStep+burnIterations));
+	}while(id1 == id2);
+	*first = id1 >= burnIterations ? data->positions[chainID][id1-burnIterations] : burnData->positions[chainID][id1];
+	*second = id2 >= burnIterations ? data->positions[chainID][id2-burnIterations] : burnData->positions[chainID][id2];
+	return true;
+}
+
+/*! \brief Put the saved archive of the chains that are not stored back in place on resume
+ *
+ * Has to run after applyEvidenceTotals, which sets the step offsets the archive's step counts refer to.
+ */
+void bayesshipSampler::restoreHotArchive(samplerData *data)
+{
+	#ifdef _HDF5
+	if(!historyArchiveActive() || resumedGenerationDir.empty()){return;}
+	if(resumeArchiveStride.size() != (size_t)chainN){
+		std::cout<<"NOTE: this checkpoint has no hot-chain archive; it starts from the steps taken after this restart"<<std::endl;
+		return;
+	}
+	std::string file = resumedGenerationDir+"hotArchive.hdf5";
+	if(data->read_hot_archive(ensembleN, file) != 0){
+		errorMessage("ERROR: could not read the hot-chain archive "+file+" while resuming", 1);
+	}
+	int rows = 0;
+	for(int i = ensembleN ; i<chainN; i++){
+		data->archiveStride[i] = resumeArchiveStride[i];
+		data->archiveNextStep[i] = resumeArchiveNextStep[i];
+		rows = std::max(rows, data->archiveRows(i));
+		if(data->archiveNextStep[i] != data->rowsNotInMemory(i) + data->currentStepID[i]){
+			std::cout<<"WARNING: chain "<<i<<": the archive covers "<<data->archiveNextStep[i]<<" steps, but the checkpoint counts "<<data->rowsNotInMemory(i) + data->currentStepID[i]<<std::endl;
+		}
+	}
+	std::cout<<"Restored up to "<<rows<<" archived steps for each of the "<<chainN-ensembleN<<" hot chains"<<std::endl;
+	#endif
 }
 
 /*! \brief Put the saved history window of the chains that are not stored back in place on resume

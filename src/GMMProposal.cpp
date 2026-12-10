@@ -23,6 +23,7 @@ GMMProposal::GMMProposal(int chainN, int maxDim, bayesshipSampler *sampler,std::
 	}
 
 	this->models = new arma::gmm_full[chainN];
+	this->fittedArchiveVersion = std::vector<long long>(chainN, -1);
 
 	this->currentData = new samplerData*[chainN];
 	for(int i = 0 ; i<chainN; i++){
@@ -63,13 +64,21 @@ GMMProposal::~GMMProposal()
 
 bool GMMProposal::train(int chainID)
 {
-	/*Fit on the history held in memory (for hot chains, the recent window kept by keepRecentHistory)*/
-	int samples  = sampler->activeData->currentStepID[chainID];
+	/*Fit on the chain's thinned archive (hot chains with hotChainArchiveSize), otherwise on the history held in
+	 * memory (WINDOW-LEGACY: for hot chains with the window, the recent window kept by keepRecentHistory)*/
+	samplerData *d = sampler->activeData;
+	bool archive = sampler->useHistoryArchive(chainID);
+	int samples  = archive ? d->archiveRows(chainID) : d->currentStepID[chainID];
 	arma::mat data(maxDim, samples, arma::fill::zeros);
 	for(int i = 0 ; i<samples; i++){
+		positionInfo *p = archive ? d->archivePositions[chainID][i] : d->positions[chainID][i];
 		for(int j = 0 ; j<maxDim; j++){
-			data.at(j, i) = sampler->activeData->positions[chainID][i]->parameters[j];
+			data.at(j, i) = p->parameters[j];
 		}
+	}
+	if(archive){
+		/*Set even if the fit fails, so a failing archive is not refitted at every step*/
+		fittedArchiveVersion[chainID] = d->archiveVersion[chainID];
 	}
 	bool status = models[chainID].learn(data, gaussians, arma::maha_dist, arma::random_subset, km_iter, em_iter, var_floor, false);
 	if(status){
@@ -87,14 +96,22 @@ void GMMProposal::propose(positionInfo *current, positionInfo *proposed, int cha
 	stepNumber[chainID] = stepsInMemory + sampler->activeData->rowsNotInMemory(chainID);
 	if(!currentData[chainID]){
 		primed[chainID] = false;
+		fittedArchiveVersion[chainID] = -1;
 		currentData[chainID] = sampler->activeData;
 	}
 	else if(currentData[chainID] != sampler->activeData){
 		primed[chainID] = false;
+		fittedArchiveVersion[chainID] = -1;
 		currentData[chainID] = sampler->activeData;
 	}
 	bool status=true;
-	if(
+	if(sampler->useHistoryArchive(chainID)){
+		/*The archive changes only between batches: refit once after each change instead of on a step schedule*/
+		if(fittedArchiveVersion[chainID] != sampler->activeData->archiveVersion[chainID]){
+			status = train(chainID);
+		}
+	}
+	else if(
 		(stepNumber[chainID]%updateInterval== 0 && stepNumber[chainID] !=0) 
 		|| 
 		(stepsInMemory > 5*maxDim  && !primed[chainID]) 

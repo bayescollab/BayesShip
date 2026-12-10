@@ -634,6 +634,60 @@ int samplerData::rowsNotInMemory(int chain) const
 	return (int)evidenceStepOffset[chain];
 }
 
+void samplerData::updateArchive(int chain, int maxRows)
+{
+	if(maxRows < 2){return;}
+	if(archivePositions.size() != (size_t)chainN){
+		archivePositions = std::vector<std::vector<positionInfo*>>(chainN);
+		archiveSteps = std::vector<std::vector<long long>>(chainN);
+		archiveStride = std::vector<long long>(chainN, 1);
+		archiveNextStep = std::vector<long long>(chainN, 0);
+		archiveVersion = std::vector<long long>(chainN, 0);
+	}
+	long long offset = rowsNotInMemory(chain);
+	long long end = offset + currentStepID[chain];
+	/*Steps that left memory before they could be archived (e.g. a resume from a checkpoint without an archive)
+	 * are skipped*/
+	long long step = std::max(archiveNextStep[chain], offset);
+	bool changed = false;
+	std::vector<positionInfo*> &rows = archivePositions[chain];
+	std::vector<long long> &steps = archiveSteps[chain];
+	long long &stride = archiveStride[chain];
+	for(; step<end; step++){
+		if(step % stride != 0){continue;}
+		positionInfo *copy = new positionInfo(maxDim, RJ);
+		copy->updatePosition(positions[chain][step-offset]);
+		rows.push_back(copy);
+		steps.push_back(step);
+		changed = true;
+		if((int)rows.size() >= maxRows){
+			/*Double the stride: keep the rows on the coarser grid, in order*/
+			stride *= 2;
+			size_t kept = 0;
+			for(size_t r = 0 ; r<rows.size(); r++){
+				if(steps[r] % stride == 0){
+					rows[kept] = rows[r];
+					steps[kept] = steps[r];
+					kept++;
+				}
+				else{
+					delete rows[r];
+				}
+			}
+			rows.resize(kept);
+			steps.resize(kept);
+		}
+	}
+	archiveNextStep[chain] = end;
+	if(changed){archiveVersion[chain]++;}
+}
+
+int samplerData::archiveRows(int chain) const
+{
+	if(archivePositions.size() != (size_t)chainN){return 0;}
+	return (int)archivePositions[chain].size();
+}
+
 int samplerData::countIndependentSamples()
 {
 	int samples = 0 ;
@@ -818,6 +872,12 @@ samplerData::samplerData(int maxDim, int ensembleN,int ensembleSize, int iterati
 }
 samplerData::~samplerData()
 {
+	for(auto &rows : archivePositions){
+		for(positionInfo *p : rows){
+			delete p;
+		}
+	}
+	archivePositions.clear();
 	if(proposalTimes){
 		for(int i = 0 ; i<chainN; i++){
 			delete [] proposalTimes[i];
@@ -1358,6 +1418,93 @@ int samplerData::read_batch_dump(bool cold_only, std::string filename, std::vect
 	return 0;
 }
 
+int samplerData::write_hot_archive(int firstChain, std::string filename)
+{
+	try{
+		H5::H5File file(filename, H5F_ACC_TRUNC);
+		H5::Group positionGroup(file.createGroup("/HOT_ARCHIVE"));
+		H5::Group stepGroup(file.createGroup("/HOT_ARCHIVE_STEPS"));
+		for(int i = firstChain ; i<chainN; i++){
+			int L = archiveRows(i);
+			if(L < 1){continue;}
+			std::vector<double> buffer((size_t)L*maxDim);
+			std::vector<long long> steps(archiveSteps[i].begin(), archiveSteps[i].end());
+			for(int j = 0 ; j<L; j++){
+				for(int k = 0 ; k<maxDim; k++){
+					buffer[(size_t)j*maxDim+k] = archivePositions[i][j]->parameters[k];
+				}
+			}
+			hsize_t dims[2] = {(hsize_t)L, (hsize_t)maxDim};
+			hsize_t dimsSteps[1] = {(hsize_t)L};
+			H5::DataSpace space(2, dims);
+			H5::DataSpace spaceSteps(1, dimsSteps);
+			std::string name = "CHAIN "+std::to_string(i);
+			H5::DataSet dataset = positionGroup.createDataSet(name, H5::PredType::NATIVE_DOUBLE, space);
+			dataset.write(buffer.data(), H5::PredType::NATIVE_DOUBLE);
+			H5::DataSet datasetSteps = stepGroup.createDataSet(name, H5::PredType::NATIVE_LLONG, spaceSteps);
+			datasetSteps.write(steps.data(), H5::PredType::NATIVE_LLONG);
+		}
+	}
+	catch( H5::Exception &error )
+	{
+		error.printErrorStack();
+		return -1;
+	}
+	return 0;
+}
+
+int samplerData::read_hot_archive(int firstChain, std::string filename)
+{
+	if(archivePositions.size() != (size_t)chainN){
+		archivePositions = std::vector<std::vector<positionInfo*>>(chainN);
+		archiveSteps = std::vector<std::vector<long long>>(chainN);
+		archiveStride = std::vector<long long>(chainN, 1);
+		archiveNextStep = std::vector<long long>(chainN, 0);
+		archiveVersion = std::vector<long long>(chainN, 0);
+	}
+	try{
+		H5::H5File file(filename, H5F_ACC_RDONLY);
+		H5::Group positionGroup(file.openGroup("/HOT_ARCHIVE"));
+		H5::Group stepGroup(file.openGroup("/HOT_ARCHIVE_STEPS"));
+		for(int i = firstChain ; i<chainN; i++){
+			std::string name = "CHAIN "+std::to_string(i);
+			if(H5Lexists(positionGroup.getId(), name.c_str(), H5P_DEFAULT) <= 0){continue;}
+			H5::DataSet dataset(positionGroup.openDataSet(name));
+			H5::DataSet datasetSteps(stepGroup.openDataSet(name));
+			hsize_t dims[2], dimsSteps[1];
+			H5::DataSpace space(dataset.getSpace());
+			H5::DataSpace spaceSteps(datasetSteps.getSpace());
+			if(space.getSimpleExtentNdims() != 2 || spaceSteps.getSimpleExtentNdims() != 1){return -1;}
+			space.getSimpleExtentDims(dims);
+			spaceSteps.getSimpleExtentDims(dimsSteps);
+			if((int)dims[1] != maxDim || dims[0] != dimsSteps[0]){return -1;}
+			int L = (int)dims[0];
+			std::vector<double> buffer((size_t)L*maxDim);
+			std::vector<long long> steps(L);
+			dataset.read(buffer.data(), H5::PredType::NATIVE_DOUBLE);
+			datasetSteps.read(steps.data(), H5::PredType::NATIVE_LLONG);
+			for(positionInfo *p : archivePositions[i]){delete p;}
+			archivePositions[i].clear();
+			archiveSteps[i] = steps;
+			for(int j = 0 ; j<L; j++){
+				positionInfo *p = new positionInfo(maxDim, RJ);
+				for(int k = 0 ; k<maxDim; k++){
+					p->parameters[k] = buffer[(size_t)j*maxDim+k];
+				}
+				archivePositions[i].push_back(p);
+			}
+			archiveVersion[i]++;
+		}
+	}
+	catch( H5::Exception &error )
+	{
+		error.printErrorStack();
+		return -1;
+	}
+	return 0;
+}
+
+/*WINDOW-LEGACY (see docs/hot_chain_history.md): the history-window file*/
 int samplerData::write_history_window(int firstChain, int rows, std::string filename)
 {
 	try{

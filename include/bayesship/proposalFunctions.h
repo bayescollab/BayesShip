@@ -387,6 +387,10 @@ public:
 
 	bool *primed=nullptr;
 
+	/*! Archive version (samplerData::archiveVersion) each chain's model was last fitted to; -1 if not fitted to
+	 * the archive. With the hot-chain archive, a chain refits only when its archive has changed.*/
+	std::vector<long long> fittedArchiveVersion;
+
 
 	std::vector<std::vector<int>> blocks;
 	std::vector<double> blockProb;

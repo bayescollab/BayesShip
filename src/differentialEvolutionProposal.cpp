@@ -15,16 +15,8 @@ differentialEvolutionProposal::differentialEvolutionProposal(bayesshipSampler *s
 
 void differentialEvolutionProposal::propose(positionInfo *currentPosition, positionInfo *proposedPosition, int chainID,int stepID,double *MHRatioModifications)
 {
-	samplerData *data = sampler->getActiveData();
-	int currentStep = data->currentStepID[chainID];
-
 	proposedPosition->updatePosition(currentPosition);
 
-	/*Not doing RJ version yet..*/
-	if(currentStep < 2 ){
-	//if(true){
-		return;
-	}
 	positionInfo *historyPosition1=nullptr;
 	positionInfo *historyPosition2=nullptr;
 	int internalDim = sampler->maxDim;
@@ -35,39 +27,9 @@ void differentialEvolutionProposal::propose(positionInfo *currentPosition, posit
 		std::cout<<"DIFFERENTIAL EVOLUTION DOESN'T WORK WITH RJ YET"<<std::endl;
 		return;
 	}
-
-	if(sampler->burnPeriod || !sampler->burnData){
-	//if(true){
-		int id1, id2=-1 ;
-		id1 = (int) (gsl_rng_uniform(sampler->rvec[chainID])*currentStep);
-		do{
-			id2 = (int) (gsl_rng_uniform(sampler->rvec[chainID])*currentStep);
-		}while(id1 ==id2)	;
-		historyPosition1 = data->positions[chainID][id1];
-		historyPosition2 = data->positions[chainID][id2];
-	}
-	else{
-		int burnIterations = sampler->burnData->currentStepID[chainID];
-		int id1, id2=-1 ;
-		id1 = (int)(gsl_rng_uniform(sampler->rvec[chainID])*(currentStep+burnIterations));
-		do{
-			id2 = (int)(gsl_rng_uniform(sampler->rvec[chainID])*(currentStep+burnIterations));
-		}while(id1 ==id2)	;
-		if(id1 >= burnIterations){
-			historyPosition1 = data->positions[chainID][id1-burnIterations];
-		}
-		else {
-			historyPosition1 = sampler->burnData->positions[chainID][id1];
-
-		}
-		if(id2 >= burnIterations){
-			historyPosition2 = data->positions[chainID][id2-burnIterations];
-		}
-		else {
-			historyPosition2 = sampler->burnData->positions[chainID][id2];
-
-		}
-
+	/*The pool (archive, or history in memory plus burn-in) is chosen in bayesshipSampler::drawHistoryPair*/
+	if(!sampler->drawHistoryPair(chainID, &historyPosition1, &historyPosition2)){
+		return;
 	}
 
 	//double stepWidth = 1;

@@ -234,7 +234,19 @@ public:
 	int checkpointGenerationsToKeep = 2;
 	/*! On resume, each chain's log likelihood and log prior are re-evaluated at its checkpointed position and must match the values the checkpoint recorded to within this relative tolerance, or sampling stops: a mismatch means the likelihood or prior was rebuilt differently from the run being continued. Negative disables the check.*/
 	double resumeValueRelTol = 1e-10;
-	/*! With coldOnlyStorage (non-RJ), each chain that is not stored keeps only its last hotChainHistoryLength steps in
+	/*! With coldOnlyStorage (non-RJ, ensembleSize > 1), each chain that is not stored keeps a thinned archive of its
+	 * whole sampling history, at most hotChainArchiveSize rows (between half and all of that, spread evenly over the
+	 * run). Once a chain's archive holds hotChainArchiveMinRows rows, differential evolution draws its pairs from the
+	 * archive alone, and the GMM is fitted to it, so the proposal adapts less and less as the run goes on, as it does
+	 * with the full history. The archive is saved with every checkpoint generation and restored on resume. With the
+	 * archive on, the chain keeps only its current position in memory, and hotChainHistoryLength is not used.
+	 * 0 turns the archive off. See docs/hot_chain_history.md.*/
+	int hotChainArchiveSize = 0;
+	/*! Rows a chain's archive must hold before proposals use it (capped at hotChainArchiveSize/2). Before that (the
+	 * first batch of sampling), they draw from the burn-in and current-batch history as without an archive.*/
+	int hotChainArchiveMinRows = 1000;
+	/*! WINDOW-LEGACY (see docs/hot_chain_history.md)
+	 * With coldOnlyStorage (non-RJ), each chain that is not stored keeps only its last hotChainHistoryLength steps in
 	 * memory (trimmed after every batch); history-based proposals (differential evolution, GMM) learn from that window.
 	 * The same window is saved with every checkpoint generation and restored on resume. 0 keeps the full history in
 	 * memory and saves none.*/
@@ -359,6 +371,13 @@ public:
 	int ensembleID(int chainID);
 	samplerData *getActiveData();
 	void setActiveData( samplerData *newData);
+	/*! Whether proposals for this chain should learn from its thinned history archive (hotChainArchiveSize): the
+	 * archive is on, sampling (not burn-in) is under way, and the chain's archive holds enough rows*/
+	bool useHistoryArchive(int chainID);
+	/*! Pick two distinct earlier positions of a chain for differential evolution: from its archive
+	 * (useHistoryArchive), otherwise from the history in memory, plus the burn-in history during sampling. Returns
+	 * false if there are not yet two to pick from.*/
+	bool drawHistoryPair(int chainID, positionInfo **first, positionInfo **second);
 
 	
 	/*! Write a new checkpoint generation (see commitBatch / writeCheckpoint in bayesshipSampler.cpp). Returns false if it could not be written; the previous generation is then untouched.*/
@@ -408,8 +427,20 @@ private:
 	void restoreHistory(samplerData *data);
 	/*! Generation directory (with trailing /) the run was resumed from; empty for a fresh run or a legacy checkpoint*/
 	std::string resumedGenerationDir;
-	bool historyWindowActive();
+	/*! Whether the hot-chain archive is on (hotChainArchiveSize > 0 and the layout allows it)*/
+	bool historyArchiveActive();
+	/*! Add the steps of the batch just taken to every hot chain's archive (called before its checkpoint is written)*/
+	void updateHotArchive(samplerData *data);
+	/*! Archive stride and next step per chain, read from the checkpoint being resumed (empty if it has none)*/
+	std::vector<long long> resumeArchiveStride;
+	std::vector<long long> resumeArchiveNextStep;
+	int resumeArchiveSize = 0;
+	void restoreHotArchive(samplerData *data);
+	/*! Drop the hot chains' history from memory after a batch (kept with the archive: it trims to one row then)*/
 	void trimHotHistory(samplerData *data);
+	/*! WINDOW-LEGACY (see docs/hot_chain_history.md): whether the recent-history window is on*/
+	bool historyWindowActive();
+	/*! WINDOW-LEGACY (see docs/hot_chain_history.md)*/
 	void restoreHotHistory(samplerData *data);
 	void writeFinalOutput(samplerData *data);
 	void writeStatAtomic(samplerData *data, std::string filename);

@@ -151,6 +151,35 @@ public:
 	/*! Steps of this chain that calculateEvidence counts but that are not held in memory (dropped by keepRecentHistory,
 	 * or taken before a resume that did not reload them). currentStepID + this is the chain's step count in the run.*/
 	int rowsNotInMemory(int chain) const;
+
+	/*! \name Thinned history archive (hot chains, see bayesshipSampler::hotChainArchiveSize)
+	 * A thinned copy of a chain's whole sampling history: every archiveStride-th step (counted from the start of
+	 * sampling, as rowsNotInMemory + row), with the stride doubled and every other row dropped whenever the archive
+	 * reaches its size limit. It therefore always holds between half and all of the limit, spread evenly over the
+	 * run, and changes by a vanishing fraction per batch. Empty vectors mean no archive.*/
+	///@{
+	/*! Copies of the archived positions -- shape [chainN][rows]*/
+	std::vector<std::vector<positionInfo*>> archivePositions;
+	/*! Run step of each archived row -- shape [chainN][rows]*/
+	std::vector<std::vector<long long>> archiveSteps;
+	/*! Current thinning stride of each chain*/
+	std::vector<long long> archiveStride;
+	/*! First run step of each chain not yet considered for the archive*/
+	std::vector<long long> archiveNextStep;
+	/*! Incremented whenever a chain's archive changes (lets proposals refit only when needed)*/
+	std::vector<long long> archiveVersion;
+	/*! Add the steps [archiveNextStep, rowsNotInMemory + currentStepID) of a chain to its archive (the current
+	 * position is counted with the next batch, as in calculateEvidence), thinning to at most maxRows rows*/
+	void updateArchive(int chain, int maxRows);
+	/*! Rows in a chain's archive (0 if there is none)*/
+	int archiveRows(int chain) const;
+	/*! Write the archives of chains [firstChain, chainN) (positions and run steps) to filename. Returns 0 on success.*/
+	int write_hot_archive(int firstChain, std::string filename);
+	/*! Read a file written by write_hot_archive; stride and next step come from the checkpoint and are set by the
+	 * caller. Returns 0 on success.*/
+	int read_hot_archive(int firstChain, std::string filename);
+	///@}
+
 	double *** convertToPrimitivePointer();
 	void deallocatePrimitivePointer(double ***newPointer);
 	int create_data_dump(bool cold_only,bool trim,std::string filename);
@@ -159,10 +188,12 @@ public:
 	int write_batch_dump(bool cold_only, const std::vector<int> &startSteps, std::string filename);
 	/*! Read a file written by write_batch_dump back into this object: the rows of each stored chain are placed at positions[chain][nextRow[chain] ...], and nextRow is advanced. Capacity must already exist (see extendSize). Returns 0 on success.*/
 	int read_batch_dump(bool cold_only, std::string filename, std::vector<int> &nextRow);
-	/*! Write the last (up to) rows steps before the current position of chains [firstChain, chainN) to filename, one
+	/*! WINDOW-LEGACY (see docs/hot_chain_history.md)
+	 * Write the last (up to) rows steps before the current position of chains [firstChain, chainN) to filename, one
 	 * dataset per chain. Returns 0 on success.*/
 	int write_history_window(int firstChain, int rows, std::string filename);
-	/*! Read a file written by write_history_window into a freshly started samplerData: for each chain in it, the
+	/*! WINDOW-LEGACY (see docs/hot_chain_history.md)
+	 * Read a file written by write_history_window into a freshly started samplerData: for each chain in it, the
 	 * position at index 0 (the restart point) moves behind the window, which fills rows 0 .. L-1. Returns 0 on success.*/
 	int read_history_window(int firstChain, std::string filename);
 	void set_trim(int trim);
