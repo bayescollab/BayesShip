@@ -1,6 +1,8 @@
 
 # Create list of source files looking for cpp files
 set (UseSWIG_TARGET_NAME_PREFERENCE STANDARD)
+# Regenerate the wrappers when a header they %include changes, not only when the .i file does
+set (SWIG_USE_SWIG_DEPENDENCIES TRUE)
 
 set(bayesshipSamplerpySRC "${CMAKE_CURRENT_SOURCE_DIR}/bayesshipSamplerpy.i")
 set_source_files_properties(${bayesshipSamplerpySRC} PROPERTIES CPLUSPLUS ON)
