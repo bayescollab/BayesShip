@@ -64,8 +64,8 @@ GMMProposal::~GMMProposal()
 
 bool GMMProposal::train(int chainID)
 {
-	/*Fit on the chain's thinned archive (hot chains with hotChainArchiveSize), otherwise on the history held in
-	 * memory (WINDOW-LEGACY: for hot chains with the window, the recent window kept by keepRecentHistory)*/
+	/*Fit on the chain's thinned archive (hot chains with hotChainArchiveSize, once it holds enough rows), otherwise
+	 * on the history held in memory (cold chains, the archive off, or the first batch of sampling)*/
 	samplerData *d = sampler->activeData;
 	bool archive = sampler->useHistoryArchive(chainID);
 	int samples  = archive ? d->archiveRows(chainID) : d->currentStepID[chainID];

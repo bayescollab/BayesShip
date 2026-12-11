@@ -239,18 +239,13 @@ public:
 	 * run). Once a chain's archive holds hotChainArchiveMinRows rows, differential evolution draws its pairs from the
 	 * archive alone, and the GMM is fitted to it, so the proposal adapts less and less as the run goes on, as it does
 	 * with the full history. The archive is saved with every checkpoint generation and restored on resume. With the
-	 * archive on, the chain keeps only its current position in memory, and hotChainHistoryLength is not used.
-	 * 0 turns the archive off. See docs/hot_chain_history.md.*/
-	int hotChainArchiveSize = 0;
+	 * archive on, the chain keeps only its current position in memory. 0 turns the archive off: hot chains then keep
+	 * their full history in memory (memory and per-batch cost grow with the run) and it is not saved in checkpoints.
+	 * Cannot change when resuming. See docs/hot_chain_history.md.*/
+	int hotChainArchiveSize = 10000;
 	/*! Rows a chain's archive must hold before proposals use it (capped at hotChainArchiveSize/2). Before that (the
 	 * first batch of sampling), they draw from the burn-in and current-batch history as without an archive.*/
 	int hotChainArchiveMinRows = 1000;
-	/*! WINDOW-LEGACY (see docs/hot_chain_history.md)
-	 * With coldOnlyStorage (non-RJ), each chain that is not stored keeps only its last hotChainHistoryLength steps in
-	 * memory (trimmed after every batch); history-based proposals (differential evolution, GMM) learn from that window.
-	 * The same window is saved with every checkpoint generation and restored on resume. 0 keeps the full history in
-	 * memory and saves none.*/
-	int hotChainHistoryLength = 2000;
 	/*! Set by sample(): true if it returned because of a stop signal or the wall-time budget before reaching its target*/
 	bool stoppedEarly = false;
 
@@ -436,12 +431,8 @@ private:
 	std::vector<long long> resumeArchiveNextStep;
 	int resumeArchiveSize = 0;
 	void restoreHotArchive(samplerData *data);
-	/*! Drop the hot chains' history from memory after a batch (kept with the archive: it trims to one row then)*/
+	/*! With the archive on, drop each hot chain's history from memory after a batch, keeping its current position*/
 	void trimHotHistory(samplerData *data);
-	/*! WINDOW-LEGACY (see docs/hot_chain_history.md): whether the recent-history window is on*/
-	bool historyWindowActive();
-	/*! WINDOW-LEGACY (see docs/hot_chain_history.md)*/
-	void restoreHotHistory(samplerData *data);
 	void writeFinalOutput(samplerData *data);
 	void writeStatAtomic(samplerData *data, std::string filename);
 	bool stopRequested(double worstBatchSeconds);

@@ -507,7 +507,6 @@ void bayesshipSampler::sample()
 		}
 	}
 	if(resuming && samplingStarted){
-		restoreHotHistory(data);	/*WINDOW-LEGACY*/
 		applyEvidenceTotals(data, !RJ && rowsStored > 0);
 		restoreHotArchive(data);
 	}
@@ -929,8 +928,8 @@ void bayesshipSampler::sampleLoop(int samples,samplerData *data)
 		//the chain at 0 should always be cold, and therefore always start with the largest possible size
 		int totalFinalSamples = samples +data->currentStepID[0]-1;
 		int *initialStepIDs = new int[chainN];
-		/*Last row each chain may fill: the cold chain's target, or less for a chain holding only a recent window of
-		 * its history (keepRecentHistory), whose storage is smaller*/
+		/*Last row each chain may fill: the cold chain's target, or less for a chain trimmed to its current position
+		 * (keepRecentHistory, with the hot-chain archive), whose storage is smaller*/
 		int *finalStepIDs = new int[chainN];
 		for(int i = 0 ; i<chainN; i++){
 			initialStepIDs[i] = data->currentStepID[i];
@@ -1964,20 +1963,11 @@ bool bayesshipSampler::writeCheckpoint(samplerData *data)
 			j["hotArchive"]["nextStep"]["Chain "+std::to_string(i)] = data->archiveNextStep[i];
 		}
 	}
-	/*WINDOW-LEGACY (see docs/hot_chain_history.md)*/
-	if(historyWindowActive()){
-		/*Recent steps of the chains not stored in batch files, so history-based proposals are not starved after a
-		 * resume. The current position is in finalPosition; the window is the steps before it.*/
-		j["historyWindow"] = {{"file","historyWindow.hdf5"},{"firstChain",ensembleN},{"rows",hotChainHistoryLength-1}};
-	}
 
 	bool ok = atomicWriteFile(tmpDir+"/sampler.json", j.dump());
 	#ifdef _HDF5
 	if(historyArchiveActive() && data->archiveStride.size() == (size_t)chainN){
 		ok = ok && data->write_hot_archive(ensembleN, tmpDir+"/hotArchive.hdf5") == 0;
-	}
-	if(historyWindowActive()){	/*WINDOW-LEGACY*/
-		ok = ok && data->write_history_window(ensembleN, hotChainHistoryLength-1, tmpDir+"/historyWindow.hdf5") == 0;
 	}
 	#endif
 	
@@ -2288,7 +2278,8 @@ void bayesshipSampler::applyEvidenceTotals(samplerData *data, bool historyReload
 			}
 			continue;
 		}
-		/*Whatever is in memory for this chain (a restored history window, or nothing) is counted by
+		/*Whatever is in memory for this chain (nothing on a resume, since hot-chain history is not
+		 * reloaded into memory) is counted by
 		 * calculateEvidence itself; the offset is the rest*/
 		double inMemory = 0;
 		for(int k = 0 ; k<data->currentStepID[i]; k++){
@@ -2378,12 +2369,6 @@ void bayesshipSampler::restoreHistory(samplerData *data)
 	#endif
 }
 
-/*WINDOW-LEGACY (see docs/hot_chain_history.md): the window is off when the archive is on*/
-bool bayesshipSampler::historyWindowActive()
-{
-	return coldOnlyStorage && !RJ && hotChainHistoryLength > 0 && ensembleSize > 1 && !historyArchiveActive();
-}
-
 bool bayesshipSampler::historyArchiveActive()
 {
 	return coldOnlyStorage && !RJ && hotChainArchiveSize > 1 && ensembleSize > 1;
@@ -2391,23 +2376,17 @@ bool bayesshipSampler::historyArchiveActive()
 
 /*! \brief Drop the history of every chain that is not stored, keeping what proposals still need
  *
- * Called after a batch is committed and before the storage is extended for the next one. With the archive on,
- * proposals learn from the archive, so only the current position stays; with the (legacy) window, the last
- * hotChainHistoryLength steps stay. The dropped steps go into the evidence offsets (keepRecentHistory). The stored
- * (cold) chains keep their full history: it is needed for the autocorrelation estimate and the final output.
+ * Called after a batch is committed and before the storage is extended for the next one. Only with the archive
+ * on: proposals then learn from the archive, so only the current position stays. The dropped steps go into the
+ * evidence offsets (keepRecentHistory). With the archive off, every chain keeps its full history in memory. The
+ * stored (cold) chains always keep their full history: it is needed for the autocorrelation estimate and the final
+ * output.
  */
 void bayesshipSampler::trimHotHistory(samplerData *data)
 {
-	int keep = 0;
-	if(historyArchiveActive()){
-		keep = 1;
-	}
-	else if(historyWindowActive()){	/*WINDOW-LEGACY*/
-		keep = hotChainHistoryLength;
-	}
-	if(keep < 1){return;}
+	if(!historyArchiveActive()){return;}
 	for(int i = ensembleN ; i<chainN; i++){
-		data->keepRecentHistory(i, keep);
+		data->keepRecentHistory(i, 1);
 	}
 }
 
@@ -2500,30 +2479,6 @@ void bayesshipSampler::restoreHotArchive(samplerData *data)
 		}
 	}
 	std::cout<<"Restored up to "<<rows<<" archived steps for each of the "<<chainN-ensembleN<<" hot chains"<<std::endl;
-	#endif
-}
-
-/*! \brief Put the saved history window of the chains that are not stored back in place on resume
- *
- * Has to run before applyEvidenceTotals, which counts what is in memory.
- */
-void bayesshipSampler::restoreHotHistory(samplerData *data)
-{
-	#ifdef _HDF5
-	if(!historyWindowActive() || resumedGenerationDir.empty()){return;}
-	std::string file = resumedGenerationDir+"historyWindow.hdf5";
-	if(!checkDirExist(file)){
-		std::cout<<"NOTE: this checkpoint has no history window for the hot chains; they restart from their positions alone"<<std::endl;
-		return;
-	}
-	if(data->read_history_window(ensembleN, file) != 0){
-		errorMessage("ERROR: could not read the hot-chain history window "+file+" while resuming", 1);
-	}
-	int rows = 0;
-	for(int i = ensembleN ; i<chainN; i++){
-		rows = std::max(rows, data->currentStepID[i]);
-	}
-	std::cout<<"Restored up to "<<rows<<" recent steps for each of the "<<chainN-ensembleN<<" hot chains"<<std::endl;
 	#endif
 }
 

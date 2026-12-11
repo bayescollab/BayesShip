@@ -1,16 +1,19 @@
-# Hot-chain history: archive and (legacy) window
+# Hot-chain history archive
 
 With `coldOnlyStorage` (non-RJ, `ensembleSize > 1`), only the cold chains go to the batch files. Differential
 evolution (DE) and the GMM proposal still learn from each hot chain's own history, so the sampler has to decide
-how much of that history to keep. There are two mechanisms:
+how much of that history to keep:
 
-- **Archive** (`hotChainArchiveSize > 0`, new): a thinned copy of the chain's *whole* sampling history.
-- **Window** (`hotChainHistoryLength > 0`, the archive off; WINDOW-LEGACY): the chain's last N steps.
+- **Archive** (`hotChainArchiveSize > 0`, the default 4000): a thinned copy of the chain's *whole* sampling
+  history, saved with every checkpoint.
+- **Archive off** (`hotChainArchiveSize = 0`): the chain keeps its whole history in memory. Memory and per-batch
+  cost grow with the run, and the history is not saved, so after a resume the proposals learn only from the steps
+  since the restart.
 
-The window is scheduled for removal if the archive validates (see "Removing the window" below). Code that exists
-only for the window carries the tag `WINDOW-LEGACY`, so `grep -rn WINDOW-LEGACY` finds it.
+Until December 2026 the sampler instead kept a **window** of each hot chain's last `hotChainHistoryLength` steps.
+The window was removed once the archive validated (below).
 
-## Why the window is being replaced
+## Why the window was replaced
 
 With the window, each hot chain's DE and GMM proposals adapt to its last N steps for the whole run. That
 adaptation never settles, and adaptive MCMC is only guaranteed to sample the target when the adaptation dies
@@ -43,66 +46,54 @@ Behaviour:
    checkpoint's archive covers every step the checkpoint counts. The archive is only updated during sampling.
 2. **DE / block DE:** `bayesshipSampler::drawHistoryPair` draws both history points from the archive once it has
    `hotChainArchiveMinRows` rows (capped at half the archive size). The pool is therefore fixed during a batch.
-   Before that (the first batch), and for cold chains, the previous rule applies: history in memory, plus the
-   burn-in history during sampling.
+   Before that (the first batch, or longer for hot chains that take few steps per batch), and for cold chains,
+   DE draws from the history in memory plus the burn-in history.
 3. **GMM:** fitted to the archive, and refitted only when the archive has changed (`archiveVersion`), i.e. once
    per batch.
 4. **Memory:** with the archive on, `trimHotHistory` keeps only each hot chain's current position; the dropped
-   steps go into the evidence offsets (`keepRecentHistory`), as with the window.
+   steps go into the evidence offsets (`keepRecentHistory`).
 5. **Checkpoints:** `hotArchive.hdf5` (per chain: positions and their step numbers) plus `hotArchive` in
    `sampler.json` (size, and each chain's stride and next step). A resume restores the archive exactly; one with a
-   different `hotChainArchiveSize` is refused. A checkpoint without an archive (e.g. from a window run) resumes
-   with an empty archive and a NOTE.
+   different `hotChainArchiveSize` is refused. A checkpoint without an archive (from a run with the archive
+   off, or from an older build with the window, whose `historyWindow.hdf5` is ignored) resumes with an empty
+   archive and a NOTE.
 6. **Cold chains:** unchanged (full history in memory, burn-in history in the DE pool).
 7. **KDE proposal:** not adapted to the archive; with the archive on it only sees the current batch of a hot
    chain. GWAT does not use it.
 
-Settings: `hotChainArchiveSize` (default 0 = off), `hotChainArchiveMinRows` (default 1000). In GWAT:
+Settings: `hotChainArchiveSize` (default 4000; 0 = off), `hotChainArchiveMinRows` (default 1000). In GWAT:
 `MCMC_modification_struct::hotChainArchiveSize`; in the GWModel drivers: `hot_chain_archive_size` in
 `sampler.yaml`.
 
-Validation so far (toy model, 12-D, two modes): with the archive off the new build reproduces the old one
-bit-for-bit; the archive satisfies the invariants above at every checkpoint; across a stop and resume, the
-archive's rows before the resume are identical to an uninterrupted run's. The EFPE check is tests E and F in
-`GWModel/EFPE/injection_rb_tests.sbatch`.
+## Validation
 
-## Removing the window
+Toy model (12-D, two modes): with the archive off, the archive build reproduced the window-era build bit-for-bit; the archive satisfies the invariants above at every checkpoint; across a stop and resume, the
+archive's rows before the resume are identical to an uninterrupted run's. The EFPE check was tests E and F in
+`GWModel/EFPE/injection_rb_tests.sbatch` (archive 4000; F stopped after 99 batches and resumed):
 
-To do once the archive is adopted (EFPE test E near the full-history result, F continuous across its resume).
-"Keep" items are shared with the archive and must stay.
+| Run | History | Mode-B weight, second half | Late 20-batch blocks |
+|---|---|---|---|
+| A | full history | 0.49 | 0.50 0.52 0.50 0.54 |
+| B | window 2000 | 0.23 | 0.24 0.25 0.27 0.25 |
+| C | window 5000 | 0.30 | 0.27 0.36 0.35 0.37 |
+| D | window 2000, resumed | 0.20 | 0.20 0.19 0.22 0.15 |
+| E | archive 4000 | 0.45 | 0.51 0.50 0.52 0.43 0.47 |
+| F | archive 4000, resumed | 0.41 | 0.48 0.45 0.47 0.42 |
 
-### BayesShip
+At the end of E and F the mode-B share is 0.4-0.6 at every temperature, as with the full history (the windowed
+runs stayed near 0.2 below T = 3). F's resume restored the archive and the weight shows no step at the resume.
+The archive runs took longer than A to start moving into mode B (about 0.05 for the first 80-100 batches) but
+then reached A's level. Batches took 150-165 s, as with the window.
 
-| Where | What | Action |
-|---|---|---|
-| `bayesshipSampler.h` | `hotChainHistoryLength` | Remove |
-| `bayesshipSampler.h/.cpp` | `historyWindowActive()` | Remove |
-| `bayesshipSampler.h/.cpp` | `restoreHotHistory()` and its call in `sample()` | Remove |
-| `bayesshipSampler.cpp` `trimHotHistory()` | the `historyWindowActive()` branch | Remove (keep the function: it trims to one row with the archive) |
-| `bayesshipSampler.cpp` `writeCheckpoint()` | `j["historyWindow"]` and the `write_history_window` call | Remove |
-| `dataUtilities.h/.cpp` | `write_history_window`, `read_history_window` | Remove |
-| `GMMProposal.cpp` | the in-memory training path and the step-schedule refit, for hot chains | Simplify (still used by cold chains and before the archive fills) |
-| `KDEProposal.cpp` | dropped-row handling (`rowsNotInMemory`) | Revisit: decide whether KDE learns from the archive |
-| `docs/checkpointing.md` | `historyWindow.hdf5`, the window section and setting | Remove |
-| `dataUtilities.h/.cpp` | `keepRecentHistory`, `rowsNotInMemory`, evidence offsets, `chainCapacity`, `extendChain` | **Keep** (used by the archive and by resume) |
-| `bayesshipSampler.cpp` | `applyEvidenceTotals` | **Keep** |
-| `bayesshipSampler.h` | `hotChainArchiveSize` default | Consider turning on by default (e.g. 4000) once the window is gone |
+Hot chains take different numbers of steps per batch (the thread pool steps chains independently; in EFPE the
+chains at T ~ 3-12 are slowest). At F's batch 99, 36 of 508 hot chains had fewer than 1000 archived steps and
+still used the burn-in fallback for DE; `hotChainArchiveMinRows` sets that threshold.
 
-Old checkpoints that contain `historyWindow.hdf5` will still resume after the removal: the file is ignored and
-the run continues with an empty archive (the NOTE path).
+## Removal of the window (December 2026)
 
-### GWAT
-
-| Where | What | Action |
-|---|---|---|
-| `include/gwat/mcmc_gw.h` | `MCMC_modification_struct::hotChainHistoryLength` | Remove |
-| `src/mcmc_gw.cpp` `set_checkpoint_options` | `sampler->hotChainHistoryLength = ...` | Remove |
-
-### GWModel drivers (testing/GWModel)
-
-| Where | What | Action |
-|---|---|---|
-| `EFPE/include/checkpoint_run.h`, `IMRPhenomD/include/checkpoint_run.h` | reading and printing `hot_chain_history_length` | Remove (both copies) |
-| `EFPE/config/sampler.yaml`, `IMRPhenomD/config/sampler.yaml` | `hot_chain_history_length` | Remove; set `hot_chain_archive_size` |
-| `injection_checkpointing.md` | `hot_chain_history_length` row | Remove |
-| `EFPE/injection_rb_tests.sbatch` | presets A–D (window tests) | Remove or keep as history |
+Removed: `hotChainHistoryLength`, `historyWindowActive`, `restoreHotHistory`, the window branch of
+`trimHotHistory`, the `historyWindow` checkpoint entry and file (`write_history_window`, `read_history_window`);
+in GWAT `MCMC_modification_struct::hotChainHistoryLength`; in the GWModel drivers the `hot_chain_history_length`
+key. Kept, because the archive and resume use them: `keepRecentHistory`, `rowsNotInMemory`, the evidence offsets,
+`chainCapacity`, `extendChain`, `applyEvidenceTotals`. The KDE proposal still learns only from the history in
+memory (GWAT does not use it).

@@ -188,14 +188,6 @@ public:
 	int write_batch_dump(bool cold_only, const std::vector<int> &startSteps, std::string filename);
 	/*! Read a file written by write_batch_dump back into this object: the rows of each stored chain are placed at positions[chain][nextRow[chain] ...], and nextRow is advanced. Capacity must already exist (see extendSize). Returns 0 on success.*/
 	int read_batch_dump(bool cold_only, std::string filename, std::vector<int> &nextRow);
-	/*! WINDOW-LEGACY (see docs/hot_chain_history.md)
-	 * Write the last (up to) rows steps before the current position of chains [firstChain, chainN) to filename, one
-	 * dataset per chain. Returns 0 on success.*/
-	int write_history_window(int firstChain, int rows, std::string filename);
-	/*! WINDOW-LEGACY (see docs/hot_chain_history.md)
-	 * Read a file written by write_history_window into a freshly started samplerData: for each chain in it, the
-	 * position at index 0 (the restart point) moves behind the window, which fills rows 0 .. L-1. Returns 0 on success.*/
-	int read_history_window(int firstChain, std::string filename);
 	void set_trim(int trim);
 	void updateBetas(double *betas);
 	void calculateEvidence();
