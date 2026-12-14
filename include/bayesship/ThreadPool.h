@@ -195,7 +195,7 @@ private:
 	{
 		for(auto i =0u; i<numThreads; i++)
 		{
-			Threads.emplace_back([=]{
+			Threads.emplace_back([=, this]{
 				while(true)
 				{
 					jobtype j;
