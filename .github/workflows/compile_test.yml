@@ -1,0 +1,38 @@
+name: CompileTest
+
+
+on:
+  pull_request:
+    branches: [master, main]
+
+jobs:
+  build:
+
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: BayesShip
+      - name: Problem Matcher
+        run:
+          echo "::add-matcher::$GITHUB_WORKSPACE/BayesShip/.github/workflows/compile_problem_matcher.json"
+      - name: Set up Container and Compile Code
+        run: |
+          set -o pipefail
+          docker build --progress=plain -t gwat_build -f "$GITHUB_WORKSPACE/BayesShip/Dockerfile" "$GITHUB_WORKSPACE/BayesShip" 2>&1 | tee build.log
+      - name: Check for Warnings
+        env:
+          REPO: ${{github.repository}}
+          RUN_ID: ${{job.check_run_id}}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+
+          num_warnings=$(grep -E -c "^(.+)/opt/.+:[0-9]+:[0-9]+: +warning:+ (.+)" build.log || true)
+          echo "Warnings: $num_warnings"
+
+          if (( num_warnings > 0 )); then
+            gh pr comment "${{ github.event.pull_request.number }}" --repo "$GITHUB_REPOSITORY" --body "Compiling resulted in $num_warnings warnings. Please see the \"Compile Test\" check"
+          fi
