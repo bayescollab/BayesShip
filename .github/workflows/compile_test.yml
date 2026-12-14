@@ -34,5 +34,5 @@ jobs:
           echo "Warnings: $num_warnings"
 
           if (( num_warnings > 0 )); then
-            gh pr comment "${{ github.event.pull_request.number }}" --repo "$GITHUB_REPOSITORY" --body "Compiling resulted in $num_warnings warnings. Please see the \"Compile Test\" check"
+            gh pr comment "${{ github.event.pull_request.number }}" --repo "$GITHUB_REPOSITORY" --body "Compile Test resulted in $num_warnings warnings. Please see the \"Compile Test\" check under github actions"
           fi
